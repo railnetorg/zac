@@ -43,6 +43,14 @@
       3. executeWithdrawal(avatar, expiry)
                                    — transfer the batch's paid share of the
                                      underlying to `accountAddress`.
+    A batch the borrower's liquidity did not cover at expiry goes to the
+    market's queue of unpaid batches, and stays unpaid until someone calls
+      repayAndProcessUnpaidWithdrawalBatches(0, maxBatches)
+                                   — pay the queued batches, oldest first,
+                                     from the liquidity the market holds.
+    A plain `repay` from the borrower does not do it: it raises the market's
+    liquidity, which then counts as reserved for those batches, but credits
+    none of them. `executeWithdrawal` claims the old batch once it is paid.
     The wait is the market's own `withdrawalBatchDuration`, an immutable set
     at market creation — read it off the market rather than assuming a value.
 
@@ -113,6 +121,14 @@
     exposure is a mandate decision, not a policy one, and the policy cannot
     make it.
 
+  repayAndProcessUnpaidWithdrawalBatches is granted with `repayAmount` pinned
+  to 0. The function is permissionless, but the keeper acts on the Safe's
+  positions only through the Safe's policy, so the Safe processes the queue of
+  its own unpaid batches itself rather than leaving that to the borrower. The
+  pin keeps the grant to the processing: with any other `repayAmount`, the
+  call would pull the Safe's underlying into the market, the same gift as
+  `repay`. `maxBatches` only bounds the loop, and is `pass`.
+
   Deliberately NOT granted:
     - executeWithdrawals(address[], uint32[]) — the batch-claim variant. Its
       `accountAddresses` array cannot be pinned to the avatar: `apply` rejects
@@ -127,13 +143,9 @@
     - borrow, closeMarket, rescueTokens, setMaxTotalSupply,
       setAnnualInterestAndReserveRatioBips — `onlyBorrower`. All five are
       present on the deployed market and each has a negative test.
-    - nukeFromOrbit(address), repayAndProcessUnpaidWithdrawalBatches(uint256,
-      uint256) — permissionless, like `updateState`. Named here because both
-      sit on the claim path and a reader will wonder: after a batch expires
-      UNPAID, funding it is anyone's call to make, so the keeper does not need
-      the Safe to hold either grant. `executeWithdrawal` then claims the old
-      batch — its `expiry` is `pass`, so no extra grant is needed for that
-      either.
+    - nukeFromOrbit(address) — permissionless, and for sanctioned accounts:
+      it moves a flagged lender's balance to an escrow. Nothing the Safe needs
+      to do on its own behalf.
     - setProtocolFeeBips(uint16), changeSphereXEngine(address) — protocol-level,
       gated to the factory and the SphereX operator respectively.
     - approve / transfer / transferFrom on the MARKET token. The market token
@@ -235,6 +247,18 @@ roles:
             param_type: "static"
             operator: "equal_to_avatar"
           - name: expiry
+            param_type: "static"
+            operator: "pass"
+
+      - signature: "function repayAndProcessUnpaidWithdrawalBatches(uint256 repayAmount, uint256 maxBatches)"
+        execution_options: "none"
+        params:
+          - name: repayAmount
+            param_type: "static"
+            operator: "equal_to"
+            value: "0"
+            value_type: "uint256"
+          - name: maxBatches
             param_type: "static"
             operator: "pass"
 {%- endfor %}

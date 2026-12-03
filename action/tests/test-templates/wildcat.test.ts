@@ -116,7 +116,7 @@ describe('wildcat/wildcat.tmpl', () => {
     expect(out).toBe(render(['weth_a']));
   });
 
-  it('TW-6: every market role carries the five lender grants and nothing else', () => {
+  it('TW-6: every market role carries the six lender grants and nothing else', () => {
     const marketRole = roles(render(['weth_a'])).find((r) => r.address === MARKET_WETH_A)!;
     expect(marketRole.functions.map((f) => f.signature)).toEqual([
       'function depositUpTo(uint256 amount)',
@@ -124,18 +124,19 @@ describe('wildcat/wildcat.tmpl', () => {
       'function queueWithdrawal(uint256 amount)',
       'function queueFullWithdrawal()',
       'function executeWithdrawal(address accountAddress, uint32 expiry)',
+      'function repayAndProcessUnpaidWithdrawalBatches(uint256 repayAmount, uint256 maxBatches)',
     ]);
   });
 
   it('TW-7: every emitted grant is execution_options "none"', () => {
     // The execution-mode axis, covered here rather than only on the fork side. The fork
-    // suite asserts it behaviourally, but only for two of the six grants (deposit on the
-    // market, approve on WETH), so widening any of the other four to `delegatecall` or
-    // `both` left all 30 fork tests green. A delegatecall grant on the market is a total
+    // suite asserts it behaviourally for two grants only (deposit on the market, approve on
+    // WETH), so widening any other one to `delegatecall` or `both` would leave the fork tests
+    // green. A delegatecall grant on the market is a total
     // compromise — it runs a 22kB contract carrying `borrow`, `closeMarket` and the rate
     // setters against the Safe's own storage — so this is asserted over EVERY emitted
     // function, and over any grant added later, instead of per hand-written case.
-    // [markets, unique underlyings] — one approve grant per underlying, five per market.
+    // [markets, unique underlyings] — one approve grant per underlying, six per market.
     for (const [markets, assets] of [
       [['weth_a'], 1],
       [['weth_a', 'usdc_a', 'weth_b'], 2],
@@ -147,7 +148,7 @@ describe('wildcat/wildcat.tmpl', () => {
       const modes = emitted.flatMap((r) =>
         r.functions.map((f) => [`${r.address} ${f.signature}`, f.execution_options] as const),
       );
-      expect(modes.length).toBe(assets + markets.length * 5);
+      expect(modes.length).toBe(assets + markets.length * 6);
       for (const [where, mode] of modes) {
         expect(mode, `${where} must be execution_options "none"`).toBe('none');
       }
@@ -162,5 +163,26 @@ describe('wildcat/wildcat.tmpl', () => {
       aliases: { wildcat: { x: { address: MARKET_WETH_A, asset: 'NOTATOKEN' } }, tokens: { WETH } },
     });
     expect(() => envBadAsset.render('wildcat/wildcat.tmpl', { markets: ['x'] })).toThrow();
+  });
+
+  it('TW-9: the unpaid-batch processing is granted with repayAmount pinned to 0', () => {
+    // Any other repayAmount would pull the Safe's underlying into the market, the same gift
+    // as `repay`. maxBatches only bounds the loop.
+    const marketRole = roles(render(['weth_a'])).find((r) => r.address === MARKET_WETH_A)!;
+    const grant = marketRole.functions.find(
+      (f) =>
+        f.signature ===
+        'function repayAndProcessUnpaidWithdrawalBatches(uint256 repayAmount, uint256 maxBatches)',
+    ) as unknown as { params: Array<Record<string, unknown>> };
+    expect(grant.params).toEqual([
+      {
+        name: 'repayAmount',
+        param_type: 'static',
+        operator: 'equal_to',
+        value: '0',
+        value_type: 'uint256',
+      },
+      { name: 'maxBatches', param_type: 'static', operator: 'pass' },
+    ]);
   });
 });

@@ -40,6 +40,7 @@ interface IWildcatMarket {
     function queueWithdrawal(uint256 amount) external returns (uint32);
     function queueFullWithdrawal() external returns (uint32);
     function executeWithdrawal(address accountAddress, uint32 expiry) external returns (uint256);
+    function repayAndProcessUnpaidWithdrawalBatches(uint256 repayAmount, uint256 maxBatches) external;
     // Not in policy:
     function executeWithdrawals(address[] calldata accountAddresses, uint32[] calldata expiries)
         external
@@ -59,6 +60,8 @@ interface IWildcatMarket {
     function maximumDeposit() external view returns (uint256);
     function isClosed() external view returns (bool);
     function balanceOf(address account) external view returns (uint256);
+    function borrower() external view returns (address);
+    function borrowableAssets() external view returns (uint256);
 }
 
 /// @dev `HookedMarket` as stored by the market's `OpenTermHooks` instance.
@@ -98,6 +101,7 @@ interface IOpenTermHooks {
 ///           MARKET.queueWithdrawal(amount=pass)
 ///           MARKET.queueFullWithdrawal()
 ///           MARKET.executeWithdrawal(accountAddress=avatar, expiry=pass)
+///           MARKET.repayAndProcessUnpaidWithdrawalBatches(repayAmount=0, maxBatches=pass)
 ///
 ///         Happy paths for the non-executable market calls use `shouldRevert=false`: a policy
 ///         rejection still reverts (`ConditionViolation`), while a protocol-level revert is
@@ -438,8 +442,9 @@ contract WildcatRoleMainnetTest is ZacForkTest {
         // The third precondition, and the least obvious. Step 5 asserts the Safe's batch was
         // paid something, which holds because the Safe's own deposit lands in the market
         // before it queues. But expired UNPAID batches take priority: `_getUpdatedState`
-        // funds the FIFO queue of them before the pending batch, so with a backlog present
-        // the deposit is routed to older lenders' batches and the Safe's own can pay zero.
+        // reserves liquidity for the FIFO queue of them before it pays the pending batch, so
+        // with a backlog present the deposit is held for older lenders' batches and the Safe's
+        // own can pay zero.
         // That would turn this test red for protocol drift rather than for a policy defect —
         // the same failure mode as depositing exactly `minimumDeposit` did. The queue is
         // empty today; skip loudly if it ever is not.
@@ -488,6 +493,104 @@ contract WildcatRoleMainnetTest is ZacForkTest {
         uint256 available = IWildcatMarket(MARKET).getAvailableWithdrawalAmount(safeAddr, expiry);
         assertGt(available, 0, "batch paid nothing to the Safe");
         assertLe(available, depositAmount, "batch paid out more than was deposited");
+
+        _exec(MARKET, abi.encodeCall(IWildcatMarket.executeWithdrawal, (safeAddr, expiry)));
+        assertEq(IERC20(WETH).balanceOf(safeAddr), available, "claimed amount did not reach the Safe");
+    }
+
+    // ============================================================
+    // repayAndProcessUnpaidWithdrawalBatches(repayAmount, maxBatches) — scoped: repayAmount = 0
+    // ============================================================
+
+    function test_repayAndProcessUnpaidWithdrawalBatches_happy_zeroRepay() public {
+        _assertPolicyAllows(MARKET, abi.encodeCall(IWildcatMarket.repayAndProcessUnpaidWithdrawalBatches, (0, 10)));
+    }
+
+    /// Any other `repayAmount` would pull the Safe's underlying into the market as a gift to
+    /// the borrower's debt, the same as `repay`.
+    function test_repayAndProcessUnpaidWithdrawalBatches_nonZeroRepay_rejected() public {
+        expectPolicyReject(
+            modAddr,
+            ALICE,
+            MARKET,
+            abi.encodeCall(IWildcatMarket.repayAndProcessUnpaidWithdrawalBatches, (1, 10)),
+            CALL,
+            ROLE_KEY
+        );
+        expectPolicyReject(
+            modAddr,
+            ALICE,
+            MARKET,
+            abi.encodeCall(IWildcatMarket.repayAndProcessUnpaidWithdrawalBatches, (AMOUNT, 0)),
+            CALL,
+            ROLE_KEY
+        );
+    }
+
+    // ============================================================
+    // End-to-end: a batch unpaid at expiry, processed by the Safe, then claimed
+    // ============================================================
+
+    /// The borrower borrows the market's free liquidity, so the Safe's batch expires unpaid.
+    /// The borrower then repays with a plain `repay`, which leaves the batch unpaid; the Safe
+    /// processes the queue itself, through the policy, and claims.
+    function test_lifecycle_unpaidBatchProcessedBySafe() public {
+        HookedMarket memory hooked = IOpenTermHooks(HOOKS).getHookedMarket(MARKET);
+        uint256 depositAmount = hooked.minimumDeposit + AMOUNT;
+        vm.skip(IWildcatMarket(MARKET).isClosed(), "market is closed on this fork");
+        vm.skip(
+            IWildcatMarket(MARKET).maximumDeposit() < depositAmount,
+            "market has less remaining capacity than the test's deposit"
+        );
+        vm.skip(
+            IWildcatMarket(MARKET).getUnpaidBatchExpiries().length > 0,
+            "market has an unpaid withdrawal backlog, which takes priority over the test's batch"
+        );
+        vm.skip(
+            IOpenTermHooks(HOOKS).getRoleProvider(ROLE_PROVIDER) == 0,
+            "ROLE_PROVIDER is no longer registered on the hooks instance"
+        );
+        address borrower = IWildcatMarket(MARKET).borrower();
+
+        // --- setup outside the policy: the Safe lends, and the borrower takes the liquidity ---
+        vm.prank(ROLE_PROVIDER);
+        IOpenTermHooks(HOOKS).grantRole(safeAddr, uint32(block.timestamp));
+        deal(WETH, safeAddr, depositAmount);
+        _exec(WETH, abi.encodeCall(IERC20.approve, (MARKET, depositAmount)));
+        _exec(MARKET, abi.encodeCall(IWildcatMarket.deposit, (depositAmount)));
+        uint256 borrowable = IWildcatMarket(MARKET).borrowableAssets();
+        vm.skip(borrowable == 0, "nothing borrowable on this fork");
+        vm.prank(borrower);
+        IWildcatMarket(MARKET).borrow(borrowable);
+
+        // --- the Safe queues its exit; nothing is left to pay it at expiry ---
+        _exec(MARKET, abi.encodeCall(IWildcatMarket.queueFullWithdrawal, ()));
+        uint32 expiry = IWildcatMarket(MARKET).currentState().pendingWithdrawalExpiry;
+        vm.warp(uint256(expiry) + 1);
+        IWildcatMarket(MARKET).updateState();
+        uint32[] memory unpaid = IWildcatMarket(MARKET).getUnpaidBatchExpiries();
+        assertEq(unpaid.length, 1, "the Safe's batch did not go unpaid");
+        assertEq(uint256(unpaid[0]), uint256(expiry), "the unpaid batch is not the Safe's");
+        uint256 before = IWildcatMarket(MARKET).getAvailableWithdrawalAmount(safeAddr, expiry);
+
+        // --- a plain repay raises the market's liquidity but credits no unpaid batch ---
+        uint256 repayment = 2 * depositAmount + IWildcatMarket(MARKET).currentState().accruedProtocolFees;
+        deal(WETH, borrower, repayment);
+        vm.startPrank(borrower);
+        IERC20(WETH).approve(MARKET, repayment);
+        IWildcatMarket(MARKET).repay(repayment);
+        vm.stopPrank();
+        assertEq(
+            IWildcatMarket(MARKET).getAvailableWithdrawalAmount(safeAddr, expiry),
+            before,
+            "a plain repay credited the unpaid batch"
+        );
+
+        // --- the Safe processes the queue through the policy, then claims ---
+        _exec(MARKET, abi.encodeCall(IWildcatMarket.repayAndProcessUnpaidWithdrawalBatches, (0, unpaid.length)));
+        uint256 available = IWildcatMarket(MARKET).getAvailableWithdrawalAmount(safeAddr, expiry);
+        assertGt(available, before, "processing the queue paid the Safe's batch nothing");
+        assertEq(IWildcatMarket(MARKET).getUnpaidBatchExpiries().length, 0, "the batch is still unpaid");
 
         _exec(MARKET, abi.encodeCall(IWildcatMarket.executeWithdrawal, (safeAddr, expiry)));
         assertEq(IERC20(WETH).balanceOf(safeAddr), available, "claimed amount did not reach the Safe");
