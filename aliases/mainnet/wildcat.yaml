@@ -4,3 +4,7 @@
 wintermute_weth:
   address: "0xBAd1b632E90Ce02af868f07c572adB067eB98353"
   asset:   "WETH"
+
+wintermute_usdc:
+  address: "0xC9499006a149C553d18171747ED19Aa7C6Dd19E2"
+  asset:   "USDC"
